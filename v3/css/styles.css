@@ -221,3 +221,16 @@ address { font-style: normal; }
 
 /* Panels get focus from #hash links; the active tab already shows where you are. */
 [role="tabpanel"]:focus, [role="tabpanel"]:focus-visible { outline: none; }
+
+/* Header stays visible while scrolling, black bar. */
+.site-header { position: sticky; top: 0; z-index: 20; background: #111; border-bottom-color: #111; color: #fff; }
+.site-header .brand, .site-header nav a { color: #fff; }
+.site-header nav a:hover, .site-header .brand:hover { color: #fff; text-decoration-color: var(--blue); }
+.site-header .action:not(.primary) { color: #fff; border-color: #fff; }
+section[id], [id^="bogota"], #medellin { scroll-margin-top: 96px; }
+
+/* Brand band runs edge to edge of the window, below the Marcas text. */
+html, body { overflow-x: clip; }
+#marcas .brand-band { grid-column: 1 / -1; width: 100vw; margin: 0 0 0 calc(50% - 50vw); }
+#marcas .band-control { grid-column: 4 / span 8; justify-self: start; }
+@media (max-width: 850px) { #marcas .band-control { grid-column: 1 / -1; } }
