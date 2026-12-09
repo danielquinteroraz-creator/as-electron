@@ -113,3 +113,90 @@ for (const { panel } of locations) {
     }
   });
 }
+
+const band = document.querySelector('.brand-band');
+const bandControl = document.querySelector('.band-control');
+bandControl.hidden = false;
+bandControl.addEventListener('click', () => {
+  bandControl.setAttribute('aria-pressed', String(band.classList.toggle('paused')));
+});
+
+const magnetPreference = matchMedia('(hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference)');
+const magnets = Array.from(document.querySelectorAll('.magnetic'), (button) => ({
+  button,
+  label: button.firstElementChild,
+  x: 0,
+  y: 0,
+}));
+let pointer;
+let magnetFrame = 0;
+
+function updateMagnets() {
+  magnetFrame = 0;
+  let settling = false;
+  for (const magnet of magnets) {
+    const { button, label, x, y } = magnet;
+    let targetX = 0;
+    let targetY = 0;
+    if (pointer && button.getClientRects().length && !button.matches(':focus-visible')) {
+      const bounds = button.getBoundingClientRect();
+      const left = bounds.left - x;
+      const top = bounds.top - y;
+      const dx = pointer.x - (left + bounds.width / 2);
+      const dy = pointer.y - (top + bounds.height / 2);
+      const distance = Math.hypot(dx / (bounds.width * .7), dy / (bounds.height * .7));
+      if (distance < 1) {
+        const pull = (1 - distance) * .65;
+        targetX = Math.max(-8, -left, Math.min(8, dx * pull, document.documentElement.clientWidth - left - bounds.width));
+        targetY = Math.max(-8, Math.min(8, dy * pull));
+      }
+    }
+    magnet.x = Math.abs(targetX - x) < .05 ? targetX : x + (targetX - x) * .22;
+    magnet.y = Math.abs(targetY - y) < .05 ? targetY : y + (targetY - y) * .22;
+    button.style.transform = magnet.x || magnet.y ? `translate(${magnet.x}px, ${magnet.y}px)` : '';
+    label.style.transform = magnet.x || magnet.y ? `translate(${magnet.x / 2}px, ${magnet.y / 2}px)` : '';
+    settling ||= magnet.x !== targetX || magnet.y !== targetY;
+  }
+  if (settling) scheduleMagnets();
+}
+
+function scheduleMagnets() {
+  if (!magnetFrame) magnetFrame = requestAnimationFrame(updateMagnets);
+}
+
+function trackPointer(event) {
+  if (event.pointerType !== 'mouse') return;
+  pointer = { x: event.clientX, y: event.clientY };
+  scheduleMagnets();
+}
+
+function releaseMagnets() {
+  pointer = undefined;
+  scheduleMagnets();
+}
+
+function syncMagnetPreference() {
+  if (magnetPreference.matches) {
+    window.addEventListener('pointermove', trackPointer, { passive: true });
+    document.documentElement.addEventListener('pointerleave', releaseMagnets);
+    window.addEventListener('scroll', scheduleMagnets, { capture: true, passive: true });
+    window.addEventListener('blur', releaseMagnets);
+    return;
+  }
+  window.removeEventListener('pointermove', trackPointer);
+  document.documentElement.removeEventListener('pointerleave', releaseMagnets);
+  window.removeEventListener('scroll', scheduleMagnets, true);
+  window.removeEventListener('blur', releaseMagnets);
+  pointer = undefined;
+  cancelAnimationFrame(magnetFrame);
+  magnetFrame = 0;
+  for (const magnet of magnets) {
+    magnet.x = 0;
+    magnet.y = 0;
+    magnet.button.style.transform = '';
+    magnet.label.style.transform = '';
+  }
+}
+
+magnetPreference.addEventListener('change', syncMagnetPreference);
+syncMagnetPreference();
