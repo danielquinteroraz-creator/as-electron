@@ -1,5 +1,4 @@
 import * as store from '../store.js';
-import {roles} from '../seed.js';
 import {esc, sites, statuses, READY, DELIVERED, DIAGNOSIS, REPAIR, APPROVAL, equipment, stamp, validEmail, emailHTML} from '../emails.js';
 import {logo, page, chip, table, orderLink, empty, select, field, facts, bindForm} from './common.js';
 
@@ -143,23 +142,3 @@ export async function outbox(main,ctx,params) {
     await ctx.refresh();
   },button)));
 }
-
-export async function usersView(main,ctx) {
-  const users=await store.listUsers();
-  main.innerHTML=page('Usuarios','Administra las cuentas de las tres sedes.')
-    +`<details class="form-panel"><summary>Crear usuario</summary><form id="new-user" class="inline-form">
-      ${field('Nombre completo','name','','required maxlength="120"')}${select('Rol','role',roles)}${select('Sede','site',sites)}
-      <button class="primary">Crear cuenta</button></form></details>`
-    +table(['Empleado','Rol','Sede','Estado','Acción'],users.map(user=>[
-      `<strong>${esc(user.name)}</strong>`,esc(user.role),esc(user.site),
-      `<span class="chip mail-${user.active?1:0}">${user.active?'Activo':'Inactivo'}</span>`,
-      user.id===ctx.user.id?'Cuenta actual':`<button type="button" class="compact" data-toggle="${esc(user.id)}">${user.active?'Desactivar':'Reactivar'}</button>`
-    ]));
-  bindForm(main.querySelector('#new-user'),async data=>{await store.createUser(Object.fromEntries(data));ctx.toast('Cuenta creada.');await ctx.refresh();},ctx);
-  main.querySelectorAll('[data-toggle]').forEach(button=>button.addEventListener('click',()=>ctx.run(async ()=>{
-    await store.toggleUser(button.dataset.toggle);
-    ctx.toast('Estado de la cuenta actualizado.');
-    await ctx.refresh();
-  },button)));
-}
-

@@ -1,5 +1,6 @@
-import {seed, roles, accessories} from './seed.js';
-import {sites, statuses, RECEIVED, DIAGNOSIS, APPROVAL, PARTS, REPAIR, TESTS, READY, UNREPAIRED, CANCELED, DELIVERED, validEmail, makeEmail, equipment} from './emails.js';
+import {seed, migrateAccounts, testAccounts, roles, accessories} from './seed.js';
+import {hashPassword, matchesPassword, validPassword, passwordHint, temporaryPassword} from './passwords.js';
+import {sites, date, RECEIVED, DIAGNOSIS, APPROVAL, PARTS, REPAIR, TESTS, READY, UNREPAIRED, CANCELED, DELIVERED, validEmail, makeEmail, equipment} from './emails.js';
 
 export const transitions = {
   [RECEIVED]: [DIAGNOSIS, CANCELED],
@@ -11,7 +12,13 @@ export const transitions = {
   [READY]: [DELIVERED], [UNREPAIRED]: [DELIVERED], [CANCELED]: [DELIVERED], [DELIVERED]: []
 };
 const key = 'ase-taller-v1';
-const sessionKey = key + '-usuario';
+const sessionKey = key + '-sesion';
+const idleLimit = 8*60*60*1000;
+const lockLength = 5*60*1000;
+const lockTime = new Intl.DateTimeFormat('es-CO',{hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23',timeZone:'America/Bogota'});
+const usernameRule = /^[a-z0-9.]{1,64}$/;
+const wrongCredentials = 'Usuario o contraseña incorrectos';
+const dummyCredential = {salt:'0'.repeat(32),hash:'0'.repeat(64)};
 const office = ['Recepción', 'Jefe'];
 const channels = ['Teléfono', 'Correo', 'Presencial'];
 const budgetTypes = ['Mano de obra', 'Repuestos', 'Otros'];
@@ -20,13 +27,41 @@ const now = () => new Date().toISOString();
 const uid = () => crypto.randomUUID();
 const currentBudget = order => order.budgets.at(-1);
 const snapshot = () => JSON.parse(localStorage.getItem(key));
-const db = () => snapshot() || seed();
+const db = () => {
+  const data=snapshot();
+  requireThat(data?.schema===2,'Los datos del taller aún no están disponibles.');
+  return data;
+};
 const requireThat = (condition, message) => { if (!condition) throw new Error(message); };
 const allowed = (user, ...allowedRoles) => requireThat(allowedRoles.includes(user.role), 'Tu rol no tiene permiso para esta acción.');
-const account = data => data.users.find(user => user.id === sessionStorage.getItem(sessionKey) && user.active);
+function sessionRecord() {
+  const record=JSON.parse(sessionStorage.getItem(sessionKey));
+  if (record && Date.now()-record.lastActivity<idleLimit) return record;
+  if (record) sessionStorage.removeItem(sessionKey);
+  return null;
+}
+function beginSession(user) {
+  sessionStorage.setItem(sessionKey,JSON.stringify({id:user.id, version:user.authVersion, lastActivity:Date.now()}));
+}
+function account(data) {
+  const record=sessionRecord();
+  if (!record) return null;
+  const user=data.users.find(row=>row.id===record.id && row.active && row.authVersion===record.version);
+  if (!user) sessionStorage.removeItem(sessionKey);
+  return user || null;
+}
+function lockFor(data,username) {
+  return data.loginAttempts.find(item=>item.username===username)?.lockedUntil || 0;
+}
+function publicUser(data,user) {
+  const {id,name,username,role,site,active,mustChangePassword}=user;
+  const lockedUntil=lockFor(data,username);
+  return {id,name,username,role,site,active,mustChangePassword,lockedUntil:lockedUntil>Date.now()?lockedUntil:0};
+}
 const actor = data => {
   const user = account(data);
-  requireThat(user, 'Selecciona una cuenta activa para continuar.');
+  requireThat(user, 'Inicia sesión para continuar.');
+  requireThat(!user.mustChangePassword, 'Cambia tu contraseña en Mi cuenta para continuar.');
   return user;
 };
 const findOrder = (data,id) => {
@@ -94,26 +129,66 @@ async function persist(data) {
   await revision(data.revision);
 }
 const change = operation => exclusive(async stored => {
-  const data=stored || seed();
-  const result = operation(data);
+  const data=stored || await seed();
+  const result = await operation(data);
   if (result !== false) await persist(data);
   return result;
 });
 export async function init() {
-  if (!localStorage.getItem(key)) await exclusive(data=>data ? undefined : persist(seed()));
+  if (snapshot()?.schema!==2) await exclusive(async data=>{
+    if (!data) await persist(await seed());
+    else if (data.schema!==2) await persist(await migrateAccounts(data));
+  });
+  sessionStorage.removeItem(key+'-usuario');
 }
 export function subscribe(callback) {
   window.addEventListener('storage', event => { if (event.key === key) callback(); });
 }
-export async function demoAccounts() { return db().users.filter(user=>user.active); }
-export async function session() { return account(db()) || null; }
-export async function login(id) {
-  requireThat((await demoAccounts()).some(user=>user.id===id),'Esta cuenta está inactiva.');
-  sessionStorage.setItem(sessionKey,id);
+export async function demoAccounts() { return testAccounts(); }
+export async function session() {
+  const data=db();
+  const user=account(data);
+  return user ? publicUser(data,user) : null;
+}
+export function recordActivity() {
+  const record=sessionRecord();
+  if (record) sessionStorage.setItem(sessionKey,JSON.stringify({...record,lastActivity:Date.now()}));
+}
+function lockMessage(until) {
+  const retryAt=Math.ceil(until/1000)*1000;
+  return 'Cuenta bloqueada temporalmente. Puedes volver a intentar el '+date(retryAt)+' a las '+lockTime.format(retryAt)+'.';
+}
+const clearAttempts = (data,username) => {data.loginAttempts=data.loginAttempts.filter(item=>item.username!==username);};
+export async function login(username,password) {
+  username=clean(username).slice(0,65).toLowerCase();
+  requireThat(usernameRule.test(username) && typeof password==='string' && password.length<=128 && password.length>0, wrongCredentials);
+  const result=await change(async data=>{
+    const current=Date.now();
+    const lockedUntil=lockFor(data,username);
+    requireThat(lockedUntil<=current,lockMessage(lockedUntil));
+    data.loginAttempts=data.loginAttempts.filter(item=>!item.lockedUntil || item.lockedUntil>current);
+    const user=data.users.find(row=>row.username===username);
+    const matches=await matchesPassword(password,user?.credential || dummyCredential);
+    if (user && matches) {
+      requireThat(user.active,'Cuenta desactivada. Contacta al administrador.');
+      clearAttempts(data,username);
+      return {user:publicUser(data,user),sessionUser:user};
+    }
+    let attempt=data.loginAttempts.find(item=>item.username===username);
+    if (!attempt) {
+      attempt={username,count:0,lockedUntil:0};
+      data.loginAttempts.push(attempt);
+    }
+    if (++attempt.count>=5) attempt.lockedUntil=Date.now()+lockLength;
+    return {error:attempt.lockedUntil?lockMessage(attempt.lockedUntil):wrongCredentials};
+  });
+  if (result.error) throw new Error(result.error);
+  beginSession(result.sessionUser);
+  return result.user;
 }
 export async function logout() { sessionStorage.removeItem(sessionKey); }
 export async function reset() {
-  await exclusive(data=>persist({...seed(),revision:data?.revision}));
+  await exclusive(async data=>persist({...await seed(),revision:data?.revision}));
   await logout();
 }
 
@@ -339,7 +414,7 @@ export async function processEmails() {
   if (!db().emails.some(due)) return false;
   return change(data=>{
     const user=account(data);
-    if (!user || !data.emails.some(due)) return false;
+    if (!user || user.mustChangePassword || !data.emails.some(due)) return false;
     for (const mail of data.emails.filter(due)) {
       mail.attempts++;
       mail.lastAttempt=now();
@@ -354,30 +429,101 @@ export async function processEmails() {
 export async function listUsers() {
   const data=db();
   allowed(actor(data),'Jefe');
-  return data.users;
+  return data.users.map(user=>publicUser(data,user));
 }
 export async function listTechnicians() { return (await listUsers()).filter(user=>user.role==='Técnico' && user.active); }
-export async function createUser({name,role,site}) {
-  return change(data=>{
-    allowed(actor(data),'Jefe');
+function userEvent(data,user,target,action) {
+  data.userAudit.push({actorId:user.id,actorName:user.name,targetId:target.id,targetName:target.name,username:target.username,action,at:now()});
+}
+function findUser(data,id) {
+  const target=data.users.find(row=>row.id===id);
+  requireThat(target,'La cuenta no existe.');
+  return target;
+}
+export async function listUserAudit() {
+  const data=db();
+  allowed(actor(data),'Jefe');
+  return [...data.userAudit].reverse();
+}
+export async function createUser({name,username,role,site,password,generate=false}) {
+  return change(async data=>{
+    const user=actor(data);
+    allowed(user,'Jefe');
     requireThat(clean(name) && roles.includes(role) && sites.includes(site),'Completa nombre, rol y sede.');
-    data.users.push({id:uid(),name:clean(name),role,site,active:true});
+    username=clean(username);
+    requireThat(usernameRule.test(username),'El usuario solo admite letras minúsculas sin tildes, números y puntos (máximo 64 caracteres).');
+    requireThat(!data.users.some(row=>row.username===username),'Ese nombre de usuario ya existe.');
+    const initial=generate===true ? temporaryPassword() : password;
+    requireThat(validPassword(initial),passwordHint);
+    const target={id:uid(),name:clean(name),username,role,site,active:true,mustChangePassword:true,
+      authVersion:uid(),credential:await hashPassword(initial)};
+    data.users.push(target);
+    clearAttempts(data,username);
+    userEvent(data,user,target,'Creó la cuenta');
+    return {username, temporary:generate===true ? initial : null};
   });
 }
 export async function toggleUser(id) {
   return change(data=>{
     const user=actor(data);
     allowed(user,'Jefe');
-    const target=data.users.find(row=>row.id===id);
-    requireThat(target && target.id!==user.id,'Tu propia cuenta debe permanecer activa.');
+    const target=findUser(data,id);
+    requireThat(target.id!==user.id,'Tu propia cuenta debe permanecer activa.');
     target.active=!target.active;
+    target.authVersion=uid();
+    userEvent(data,user,target,target.active?'Reactivó la cuenta':'Desactivó la cuenta');
   });
+}
+export async function unlockUser(id) {
+  return change(data=>{
+    const user=actor(data);
+    allowed(user,'Jefe');
+    const target=findUser(data,id);
+    requireThat(lockFor(data,target.username)>Date.now(),'La cuenta ya está desbloqueada.');
+    clearAttempts(data,target.username);
+    userEvent(data,user,target,'Desbloqueó la cuenta');
+  });
+}
+export async function resetPassword(id) {
+  const result=await change(async data=>{
+    const user=actor(data);
+    allowed(user,'Jefe');
+    const target=findUser(data,id);
+    const temporary=temporaryPassword();
+    target.credential=await hashPassword(temporary);
+    target.authVersion=uid();
+    target.mustChangePassword=true;
+    clearAttempts(data,target.username);
+    userEvent(data,user,target,'Restableció la contraseña');
+    return {username:target.username,temporary,self:user.id===id,sessionUser:target};
+  });
+  if (result.self) beginSession(result.sessionUser);
+  return {username:result.username,temporary:result.temporary,self:result.self};
+}
+export async function changePassword({current,password,confirm}) {
+  const result=await change(async data=>{
+    const user=account(data);
+    requireThat(user,'Inicia sesión para continuar.');
+    requireThat(validPassword(password),passwordHint);
+    requireThat(password===confirm,'Las contraseñas nuevas no coinciden.');
+    requireThat(typeof current==='string' && current.length<=128 && current.length>0 &&
+      await matchesPassword(current,user.credential),'La contraseña actual es incorrecta.');
+    requireThat(password!==current,'La contraseña nueva debe ser diferente de la actual.');
+    user.credential=await hashPassword(password);
+    user.authVersion=uid();
+    user.mustChangePassword=false;
+    clearAttempts(data,user.username);
+    userEvent(data,user,user,'Cambió su contraseña');
+    return user;
+  });
+  beginSession(result);
 }
 export const daysInShop = order => Math.max(0,Math.floor((Date.now()-Date.parse(order.receivedAt))/86400000));
 export async function report() {
   const data=db();
   allowed(actor(data),'Jefe');
-  return {orders:await listOrders(), users:data.users, delayedDays:data.delayedDays, failed:data.emails.filter(mail=>mail.state==='Fallido')};
+  return {orders:await listOrders(), users:data.users.map(user=>publicUser(data,user)), delayedDays:data.delayedDays,
+    failed:data.emails.filter(mail=>mail.state==='Fallido')};
 }
 export async function setDelayedDays(days) {
   return change(data=>{

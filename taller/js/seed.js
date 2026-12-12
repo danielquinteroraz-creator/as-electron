@@ -1,8 +1,36 @@
 import {statuses, sites, makeEmail, READY, DELIVERED, APPROVAL} from './emails.js';
+import {hashPassword, temporaryPassword} from './passwords.js';
 
 export const roles = ['Recepción', 'Técnico', 'Jefe'];
 export const accessories = ['Cable de poder', 'Control remoto', 'Cargador', 'Base', 'Adaptador', 'Estuche'];
 const people = ['Laura Rojas', 'Daniela Gómez', 'Andrés Pardo', 'Camilo Torres', 'Valentina Ruiz', 'Mateo Restrepo', 'Marcela Cárdenas'];
+const usernameFrom = name => String(name).normalize('NFD').replace(/[\u0300-\u036f]/g,'')
+  .toLowerCase().trim().replace(/[^a-z0-9]+/g,'.').replace(/^\.|\.$/g,'').slice(0,56) || 'empleado';
+const demos = people.map((name, i) => ({
+  id:'u'+i, name, username:usernameFrom(name), role:roles[i < 2 ? 0 : i < 6 ? 1 : 2],
+  site:sites[[0,1,0,1,2,2,0][i]], password:name.split(' ')[0].normalize('NFD').replace(/[\u0300-\u036f]/g,'')+'2026!'
+}));
+
+export function testAccounts() {
+  return demos.map(account=>({...account}));
+}
+
+export async function migrateAccounts(data) {
+  const occupied = new Set([...demos.map(account=>account.username), ...data.users.map(user=>user.username).filter(Boolean)]);
+  const users = await Promise.all(data.users.map(async user=>{
+    if (user.credential && user.username) return user;
+    const demo = demos.find(account=>account.id===user.id);
+    const base = usernameFrom(user.name);
+    let username = demo?.username || base;
+    if (!demo) {
+      for (let n=2; occupied.has(username); n++) username=base+'.'+n;
+      occupied.add(username);
+    }
+    return {...user, username, credential:await hashPassword(demo?.password || temporaryPassword()),
+      mustChangePassword:!demo, authVersion:crypto.randomUUID()};
+  }));
+  return {...data, schema:2, users, loginAttempts:[], userAudit:data.userAudit || []};
+}
 const names = ['Paola Ramírez', 'Jorge Medina', 'Natalia Castaño', 'Santiago Arias', 'Lucía Bernal', 'Hernán Salazar', 'Andrea López', 'Carlos Ospina', 'Gabriela Mejía', 'Ricardo Peña', 'Diana Valencia', 'Mónica Castro', 'Felipe Marín', 'Óscar Quintero', 'Tatiana Silva', 'Muebles Córdoba S.A.S.', 'Sandra Gutiérrez', 'Hugo Acosta', 'Claudia León', 'Julián Vargas', 'Lina Henao', 'Sebastián Patiño', 'Rosa Martínez', 'Iván Suárez', 'Martha Ríos', 'Miguel Pérez', 'Patricia Ochoa', 'Diego Herrera', 'Sara Jaramillo', 'Manuel Rincón'];
 const devices = [
   ['Televisor', 'Sony', 'Bravia KD-55X75K', 'Enciende y luego se apaga'],
@@ -16,7 +44,7 @@ const devices = [
   ['Portátil', 'Lenovo', 'ThinkPad E14', 'El teclado responde de forma intermitente']
 ];
 
-export function seed() {
+export async function seed() {
   const now = Date.now();
   const at = (days, hours = 0) => new Date(now - days * 86400000 + hours * 3600000).toISOString();
   const users = people.map((name, i) => ({id:'u'+i, name, role:roles[i < 2 ? 0 : i < 6 ? 1 : 2], site:sites[[0,1,0,1,2,2,0][i]], active:true}));
@@ -65,5 +93,5 @@ export function seed() {
     order.history.sort((a,b)=>a.at.localeCompare(b.at));
     return order;
   });
-  return {schema:1, nextOrder:124, delayedDays:14, users, clients, orders, emails};
+  return migrateAccounts({nextOrder:124, delayedDays:14, users, clients, orders, emails});
 }

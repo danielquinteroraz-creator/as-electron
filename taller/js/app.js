@@ -1,10 +1,11 @@
 import * as store from './store.js';
 import {esc} from './emails.js';
 import {roles} from './seed.js';
-import {brand, logo, page} from './ui/common.js';
+import {brand, page} from './ui/common.js';
 import {reception} from './ui/reception.js';
 import {orderView} from './ui/order.js';
-import {ordersView, dashboard, outbox, usersView} from './ui/lists.js';
+import {ordersView, dashboard, outbox} from './ui/lists.js';
+import {accountView, loginView, usersView} from './ui/accounts.js';
 
 const main=document.querySelector('main');
 const header=document.querySelector('#header');
@@ -16,7 +17,7 @@ const home=user=>user.role==='Jefe'?'panel':user.role==='Técnico'?'cola':'orden
 const navItems=[
   ['panel','Panel',['Jefe']], ['ordenes','Órdenes',roles], ['recepcion','Nueva orden',['Recepción','Jefe']],
   ['cola','Cola',['Técnico','Jefe']], ['custodia','Custodia',['Recepción','Jefe']],
-  ['salida','Bandeja de salida',['Recepción','Jefe']], ['usuarios','Usuarios',['Jefe']]
+  ['salida','Bandeja de salida',['Recepción','Jefe']], ['usuarios','Usuarios',['Jefe']], ['mi-cuenta','Mi cuenta',roles]
 ];
 let toastTimer, revision=0, sessionId='', running=false;
 
@@ -32,6 +33,7 @@ function openDialog(title,content) {
   dialog.innerHTML=`<div class="dialog-title"><h2 id="dialog-title">${esc(title)}</h2><form method="dialog"><button autofocus>Cerrar</button></form></div>${content}`;
   dialog.addEventListener('close',()=>{if(opener?.isConnected) opener.focus();else main.focus();},{once:true});
   dialog.showModal();
+  return dialog;
 }
 async function run(action,button) {
   if (button?.disabled) return;
@@ -40,36 +42,32 @@ async function run(action,button) {
   catch(error) {toast(error.message,true);}
   finally {if (button) button.disabled=false;}
 }
-async function useAccount(id) {
-  await store.login(id);
-  const user=await store.session();
+async function enter(user,force=false) {
   if (dialog.open) dialog.close();
-  location.hash='/'+home(user);
+  history.replaceState(null,'','#/'+(force || user.mustChangePassword?'mi-cuenta':home(user)));
   await render(true);
 }
-function accountsHTML(accounts) {
-  return roles.map(role=>`<section class="account-group"><h2>${role==='Jefe'?'Jefe / administración':role}</h2><div class="accounts">
-    ${accounts.filter(user=>user.role===role).map(user=>`<button type="button" data-account="${esc(user.id)}"><strong>${esc(user.name)}</strong><small>${esc(user.site)}</small></button>`).join('')}</div></section>`).join('');
-}
-function linkAccounts(node) {
-  node.querySelectorAll('[data-account]').forEach(button=>button.addEventListener('click',()=>run(()=>useAccount(button.dataset.account),button)));
+async function exit(expired=false) {
+  await store.logout();
+  if (dialog.open) dialog.close();
+  history.replaceState(null,'',location.pathname+location.search);
+  if (expired) toast('Tu sesión terminó. Inicia sesión nuevamente.');
+  await render(true);
 }
 function setupHeader(user,segment) {
   if (!user) {header.innerHTML='';return;}
-  header.innerHTML=`<div class="header-top"><div class="wrap toolbar">
-    <a href="#/${home(user)}" class="brand" aria-label="AS Electrón Taller, inicio">${brand}</a>
-    <form id="global-search" role="search"><label for="search" class="sr-only">Búsqueda global</label>
-      <input type="search" id="search" name="q" placeholder="Orden, cliente, serie…" value="${esc(params().get('q') || '')}" required><kbd aria-hidden="true">/</kbd><button type="submit" aria-label="Buscar">Buscar</button></form>
-    <div class="identity"><strong>${esc(user.name)}</strong><small>${esc(user.role)} · ${esc(user.site)}</small></div>
-    <button type="button" id="switch">Cambiar de usuario</button>
+  const forced=user.mustChangePassword;
+  header.innerHTML=`<div class="header-top"><div class="wrap toolbar${forced?' account-only':''}">
+    <a href="#/${forced?'mi-cuenta':home(user)}" class="brand" aria-label="AS Electrón Taller, inicio">${brand}</a>
+    ${forced?'':`<form id="global-search" role="search"><label for="search" class="sr-only">Búsqueda global</label>
+      <input type="search" id="search" name="q" placeholder="Orden, cliente, serie…" value="${esc(params().get('q') || '')}" required><kbd aria-hidden="true">/</kbd><button type="submit" aria-label="Buscar">Buscar</button></form>`}
+    <div class="identity"><a href="#/mi-cuenta" aria-label="Mi cuenta, ${esc(user.name)}"${segment==='mi-cuenta'?' aria-current="page"':''}>${esc(user.name)}</a><small>${esc(user.role)} · ${esc(user.site)}</small></div>
+    <button type="button" id="logout">Cerrar sesión</button>
     </div></div>
-    <nav aria-label="Navegación de Taller"><div class="wrap navigation">${navItems.filter(item=>item[2].includes(user.role)).map(([path,label])=>
-      `<a href="#/${path}"${segment===path?' aria-current="page"':''}>${label}</a>`).join('')}</div></nav>`;
-  header.querySelector('#switch').addEventListener('click',event=>run(async ()=>{
-    openDialog('Cambiar de usuario',accountsHTML(await store.demoAccounts()));
-    linkAccounts(dialog);
-  },event.currentTarget));
-  header.querySelector('#global-search').addEventListener('submit',event=>{
+    ${forced?'':`<nav aria-label="Navegación de Taller"><div class="wrap navigation">${navItems.filter(item=>item[0]!=='mi-cuenta' && item[2].includes(user.role)).map(([path,label])=>
+      `<a href="#/${path}"${segment===path?' aria-current="page"':''}>${label}</a>`).join('')}</div></nav>`}`;
+  header.querySelector('#logout').addEventListener('click',event=>run(()=>exit(),event.currentTarget));
+  header.querySelector('#global-search')?.addEventListener('submit',event=>{
     event.preventDefault();
     const value=header.querySelector('#search').value.trim();
     if (value) location.hash='/ordenes?q='+encodeURIComponent(value);
@@ -80,20 +78,19 @@ async function render(focus=false, preserveHeader=false) {
   const user=await store.session();
   if (version!==revision) return;
   sessionId=user?.id || '';
-  const [segment,id]=route();
+  let [segment,id]=route();
+  if (user?.mustChangePassword && segment!=='mi-cuenta') {
+    segment='mi-cuenta';
+    history.replaceState(null,'','#/mi-cuenta');
+  }
   const query=params();
   if (user && !segment) {location.hash='/'+home(user);return;}
   const screen=document.createElement('div');
-  const ctx={user,toast,run,dialog:openDialog,refresh:()=>render(false,true)};
+  const ctx={user,toast,run,enter,dialog:openDialog,refresh:()=>render(false,true)};
   if (!preserveHeader || !user) setupHeader(user,segment);
   try {
-    if (!user) {
-      screen.innerHTML=`<div class="login"><div class="login-brand"><img src="${logo}" alt="AS Electrón"><span>Taller</span></div>
-        <h1>Ingreso al taller</h1><p>Selecciona una cuenta de demostración.</p>
-        ${accountsHTML(await store.demoAccounts())}
-        <p class="login-note">En la versión real cada empleado entra con usuario y contraseña</p></div>`;
-      linkAccounts(screen);
-    } else {
+    if (!user) await loginView(screen,ctx);
+    else {
       const nav=navItems.find(item=>item[0]===segment);
       if (!nav) throw new Error('La página solicitada no existe.');
       if (!nav[2].includes(user.role)) throw new Error('Tu rol no tiene acceso a esta sección.');
@@ -104,6 +101,7 @@ async function render(focus=false, preserveHeader=false) {
         case 'recepcion': reception(screen,ctx); break;
         case 'salida': await outbox(screen,ctx,query); break;
         case 'usuarios': await usersView(screen,ctx); break;
+        case 'mi-cuenta': accountView(screen,ctx); break;
       }
     }
   } catch(error) {
@@ -113,7 +111,7 @@ async function render(focus=false, preserveHeader=false) {
   if (version!==revision) return;
   const restore=main.contains(document.activeElement);
   main.replaceChildren(screen);
-  if (focus || restore) main.focus({preventScroll:!focus});
+  if (focus || restore) (screen.querySelector('#login-username') || main).focus({preventScroll:!focus});
   if (focus) window.scrollTo(0,0);
   document.title=(screen.querySelector('h1')?.textContent || 'Taller')+' · AS Electrón';
 }
@@ -130,6 +128,9 @@ function notifySync() {
   main.prepend(line);
 }
 window.addEventListener('hashchange',()=>run(()=>render(true)));
+for (const eventName of ['pointerdown','keydown','input','wheel','touchmove']) {
+  document.addEventListener(eventName,event=>{if (event.isTrusted && sessionId) store.recordActivity();},{passive:true});
+}
 document.querySelector('.skip').addEventListener('click',event=>{event.preventDefault();main.focus();});
 document.addEventListener('keydown',event=>{
   if (event.key==='/' && !event.altKey && !event.ctrlKey && !event.metaKey && !dialog.open &&
@@ -152,9 +153,8 @@ try {
   await render();
   store.subscribe(()=>run(async ()=>{
     const user=await store.session();
-    if ((user?.id || '')!==sessionId || !user) {
-      if (dialog.open) dialog.close();
-      await render(true);
+    if (!user) {
+      if (sessionId) await exit(true);
     } else if (['salida','cola','custodia','ordenes'].includes(route()[0]) && !route()[1] && !dialog.open && !main.contains(document.activeElement)) {
       await render(false,true);
     } else notifySync();
@@ -163,7 +163,9 @@ try {
     if (running || !sessionId) return;
     running=true;
     try {
-      if (await store.processEmails() && route()[0]==='salida' && !dialog.open) await render(false,true);
+      const user=await store.session();
+      if (!user) await exit(true);
+      else if (!user.mustChangePassword && await store.processEmails() && route()[0]==='salida' && !dialog.open) await render(false,true);
     } catch(error) {toast(error.message,true);}
     finally {running=false;}
   },1200);
